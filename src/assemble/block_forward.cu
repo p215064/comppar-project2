@@ -10,7 +10,10 @@
 // individually, swap them in here by changing the version argument.
 //
 // Usage: block_forward [version] [gpu|cpu]
-//   version  kernel version passed to every launcher (default 1)
+//   version  1: kernels base (v1) + separacao QKV por memcpy2D
+//            2: kernels otimizados (v2) + separacao QKV por memcpy2D
+//            3: kernels otimizados, atencao v3 le o QKV direto (sem memcpy2D)
+//            4: como 3, mas com 2 streams (GEMMs em streams paralelos)
 //   gpu      (default) time the GPU forward pass, then check its output
 //            against the CPU reference chain (the check is not timed)
 //   cpu      time the CPU reference chain only (the baseline for speedups)
@@ -144,32 +147,139 @@ static void free_gpu_buffers(const GpuBuffers &b) {
     for (float *p: all) CUDA_CHECK(cudaFree(p));
 }
 
-// One forward pass on the GPU. Input and weights in `d` (device
-// pointers); result left in b.resid2. Does not end with a device
-// synchronization: callers must synchronize before reading the result.
+// Cadeia de operacoes para um sub-conjunto de linhas (row0..row0+rows) e
+// de sequencias (b0..b0+Bn). Todas as chamadas vao para a stream atual;
+// os kernels (que usam a stream legacy por omissao) e o cuBLAS (cujo
+// stream e configurado no handle) ficam ordenados entre si pelos eventos
+// da versao 4.
+//
+// kv: versao dos kernels elementwise/reducao (1 ou 2)
+// attn_version: 1, 2 (q/k/v separados) ou 3 (QKV intercalado, sem splits)
+static void forward_range(const int kv, const int attn_version, cublasHandle_t cublas,
+                          const Params &d, const GpuBuffers &b,
+                          const int row0, const int rows, const int b0, const int Bn) {
+    const size_t off = (size_t)row0 * C;
+    const size_t off3 = (size_t)row0 * 3 * C;
+    const size_t offF = (size_t)row0 * FFN;
+
+    layernorm_forward(kv, b.ln1_out + off, d.x + off, d.ln1_w, d.ln1_b, rows, C, EPS);
+    linear_forward_cublas(cublas, b.qkv + off3, b.ln1_out + off, d.qkv_w, rows, C, 3 * C);
+
+    // b.qkv e [ROWS, 3*C] (Q, K, V concatenados por linha). A versao 3 da
+    // atencao le diretamente deste buffer (pitch 3C); nas outras, cada um
+    // de Q/K/V e copiado para o seu buffer contiguo com um cudaMemcpy2D.
+    if (attn_version != 3) {
+        CUDA_CHECK(cudaMemcpy2D(b.q + off, C * sizeof(float), b.qkv + off3, 3 * C * sizeof(float),
+                                C * sizeof(float), rows, cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy2D(b.k + off, C * sizeof(float), b.qkv + off3 + C, 3 * C * sizeof(float),
+                                C * sizeof(float), rows, cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy2D(b.v + off, C * sizeof(float), b.qkv + off3 + 2 * C, 3 * C * sizeof(float),
+                                C * sizeof(float), rows, cudaMemcpyDeviceToDevice));
+        attention_forward(attn_version, b.attn_out + off, b.q + off, b.k + off, b.v + off,
+                          Bn, T, NH, HS);
+    } else {
+        attention_forward(3, b.attn_out + off, b.qkv + off3, b.qkv + off3 + C, b.qkv + off3 + 2 * C,
+                          Bn, T, NH, HS);
+    }
+    linear_forward_cublas(cublas, b.attn_proj_out + off, b.attn_out + off, d.attn_proj_w, rows, C, C);
+    residual_forward(kv, b.resid1 + off, d.x + off, b.attn_proj_out + off, rows * C);
+    layernorm_forward(kv, b.ln2_out + off, b.resid1 + off, d.ln2_w, d.ln2_b, rows, C, EPS);
+    linear_forward_cublas(cublas, b.ffn1_out + offF, b.ln2_out + off, d.ffn1_w, rows, C, FFN);
+    gelu_forward(kv, b.gelu_out + offF, b.ffn1_out + offF, rows * FFN);
+    linear_forward_cublas(cublas, b.ffn2_out + off, b.gelu_out + offF, d.ffn2_w, rows, FFN, C);
+    residual_forward(kv, b.resid2 + off, b.resid1 + off, b.ffn2_out + off, rows * C);
+    (void)b0;
+}
+
+// Versoes 1 a 3: pipeline sequencial na stream por omissao.
+// v1 = kernels base + splits; v2 = kernels otimizados + splits;
+// v3 = kernels otimizados, atencao v3 (sem splits).
 static void gpu_forward(int version, cublasHandle_t cublas, const Params &d, const GpuBuffers &b) {
-    layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
-    linear_forward_cublas(cublas, b.qkv, b.ln1_out, d.qkv_w, ROWS, C, 3 * C);
+    switch (version) {
+        case 1: forward_range(1, 1, cublas, d, b, 0, ROWS, 0, B); break;
+        case 2: forward_range(2, 2, cublas, d, b, 0, ROWS, 0, B); break;
+        case 3: forward_range(2, 3, cublas, d, b, 0, ROWS, 0, B); break;
+        default: std::cerr << "unknown pipeline version " << version << std::endl; std::exit(1);
+    }
+}
 
-    // b.qkv is [ROWS, 3*C] (Q, K, V concatenated per row); attention_forward
-    // expects each of Q/K/V as its own contiguous [ROWS, C] buffer, so pull
-    // the three C-wide column slices out with a strided 2D device-to-device
-    // copy (src pitch 3*C floats/row, dst pitch C floats/row).
-    CUDA_CHECK(cudaMemcpy2D(b.q, C * sizeof(float), b.qkv + 0 * C, 3 * C * sizeof(float),
-                            C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
-    CUDA_CHECK(cudaMemcpy2D(b.k, C * sizeof(float), b.qkv + 1 * C, 3 * C * sizeof(float),
-                            C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
-    CUDA_CHECK(cudaMemcpy2D(b.v, C * sizeof(float), b.qkv + 2 * C, 3 * C * sizeof(float),
-                            C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
+// Versao 4: o batch e dividido ao meio e os dois ramos executam em
+// paralelo. Os kernels lancados pelos launchers (stream legacy) seguem na
+// stream por omissao; os GEMMs do cuBLAS correm em duas streams
+// non-blocking (s0, s1), sobrepondo-se aos kernels e entre si. As
+// dependencias entre kernels e GEMMs sao garantidas com eventos.
+static void gpu_forward_streams(cublasHandle_t cublas, const Params &d, const GpuBuffers &b) {
+    static cudaStream_t s0 = nullptr, s1 = nullptr;
+    if (s0 == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+    }
+    constexpr int HB = B / 2;          // sequencias por ramo
+    constexpr int HROWS = ROWS / 2;    // linhas por ramo
 
-    attention_forward(version, b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
-    linear_forward_cublas(cublas, b.attn_proj_out, b.attn_out, d.attn_proj_w, ROWS, C, C);
-    residual_forward(version, b.resid1, d.x, b.attn_proj_out, ROWS * C);
-    layernorm_forward(version, b.ln2_out, b.resid1, d.ln2_w, d.ln2_b, ROWS, C, EPS);
-    linear_forward_cublas(cublas, b.ffn1_out, b.ln2_out, d.ffn1_w, ROWS, C, FFN);
-    gelu_forward(version, b.gelu_out, b.ffn1_out, ROWS * FFN);
-    linear_forward_cublas(cublas, b.ffn2_out, b.gelu_out, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(version, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
+    cudaEvent_t ev[8];
+    for (auto &e : ev) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+
+    // helper: espera que um evento fique concluido (numa stream ou na
+    // stream legacy quando stream == 0), depois grava outro evento
+    auto step = [&](cudaStream_t stream, cudaEvent_t wait, cudaEvent_t record) {
+        if (wait != nullptr) CUDA_CHECK(cudaStreamWaitEvent(stream, wait, 0));
+        if (record != nullptr) CUDA_CHECK(cudaEventRecord(record, stream));
+    };
+
+    // Ramo 0 (linhas 0..HROWS) e ramo 1 (HROWS..ROWS). Os GEMMs de cada
+    // ramo sao alternados entre s0 e s1; os kernels correm na stream
+    // legacy, que fica ordenada face a s0/s1 atraves dos eventos.
+    const struct { size_t off, off3, offF; } half[2] = {
+        {0, 0, 0},
+        {(size_t)HROWS * C, (size_t)HROWS * 3 * C, (size_t)HROWS * FFN}
+    };
+
+    for (int i = 0; i < 2; i++) {
+        cudaStream_t gs = (i == 0) ? s0 : s1;
+        const size_t off = half[i].off, off3 = half[i].off3, offF = half[i].offF;
+
+        // LN1 (kernels, legacy) -> evento; QKV GEMM nessa stream
+        layernorm_forward(2, b.ln1_out + off, d.x + off, d.ln1_w, d.ln1_b, HROWS, C, EPS);
+        step(0, nullptr, ev[0]);
+        CUDA_CHECK(cublasSetStream(cublas, gs));
+        step(gs, ev[0], nullptr);
+        linear_forward_cublas(cublas, b.qkv + off3, b.ln1_out + off, d.qkv_w, HROWS, C, 3 * C);
+        step(gs, nullptr, ev[1]);
+
+        // atencao v3 (kernels, legacy) espera o QKV do seu ramo
+        step(0, ev[1], nullptr);
+        attention_forward(3, b.attn_out + off, b.qkv + off3, b.qkv + off3 + C,
+                          b.qkv + off3 + 2 * C, HB, T, NH, HS);
+        step(0, nullptr, ev[2]);
+
+        // projecao de atencao (GEMM na stream do ramo) espera a atencao
+        step(gs, ev[2], nullptr);
+        linear_forward_cublas(cublas, b.attn_proj_out + off, b.attn_out + off, d.attn_proj_w, HROWS, C, C);
+        step(gs, nullptr, ev[3]);
+
+        // residual + LN2 (kernels, legacy) esperam a projecao
+        step(0, ev[3], nullptr);
+        residual_forward(2, b.resid1 + off, d.x + off, b.attn_proj_out + off, HROWS * C);
+        layernorm_forward(2, b.ln2_out + off, b.resid1 + off, d.ln2_w, d.ln2_b, HROWS, C, EPS);
+        step(0, nullptr, ev[4]);
+
+        // FFN1 (GEMM) -> GELU (kernel) -> FFN2 (GEMM) -> residual
+        step(gs, ev[4], nullptr);
+        linear_forward_cublas(cublas, b.ffn1_out + offF, b.ln2_out + off, d.ffn1_w, HROWS, C, FFN);
+        step(gs, nullptr, ev[5]);
+        step(0, ev[5], nullptr);
+        gelu_forward(2, b.gelu_out + offF, b.ffn1_out + offF, HROWS * FFN);
+        step(0, nullptr, ev[6]);
+        step(gs, ev[6], nullptr);
+        linear_forward_cublas(cublas, b.ffn2_out + off, b.gelu_out + offF, d.ffn2_w, HROWS, FFN, C);
+        step(gs, nullptr, ev[7]);
+        step(0, ev[7], nullptr);
+        residual_forward(2, b.resid2 + off, b.resid1 + off, b.ffn2_out + off, HROWS * C);
+    }
+    // o resultado final fica em resid2 (stream legacy)
+    CUDA_CHECK(cublasSetStream(cublas, 0));
+    for (auto &e : ev) CUDA_CHECK(cudaEventDestroy(e));
 }
 
 // Copies the inputs to the device, times the GPU forward pass and copies
@@ -194,14 +304,18 @@ static void run_gpu(int version, const Params &h, float *out) {
     cublasCreate(&cublas);
 
     // Warm-up (untimed).
-    gpu_forward(version, cublas, d, b);
+    if (version == 4) gpu_forward_streams(cublas, d, b);
+    else gpu_forward(version, cublas, d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward(version, cublas, d, b);
+    for (int i = 0; i < GPU_REPS; i++) {
+        if (version == 4) gpu_forward_streams(cublas, d, b);
+        else gpu_forward(version, cublas, d, b);
+    }
     CUDA_CHECK(cudaEventRecord(stop));
     CUDA_CHECK(cudaEventSynchronize(stop));
     float ms = 0;
@@ -264,7 +378,7 @@ static void cpu_forward(const Params &h, float *out) {
 }
 
 static void usage(const char *prog) {
-    std::cerr << "Usage: " << prog << " [version] [gpu|cpu]" << std::endl;
+    std::cerr << "Usage: " << prog << " [1|2|3|4] [gpu|cpu]" << std::endl;
     std::exit(1);
 }
 
@@ -274,6 +388,7 @@ int main(int argc, char **argv) {
     std::string device = (argc > 2) ? argv[2] : "gpu";
     std::transform(device.begin(), device.end(), device.begin(), ::tolower);
     if (device != "gpu" && device != "cpu") usage(argv[0]);
+    if (version < 1 || version > 4) usage(argv[0]);
 
     // Keep the pipeline inputs reproducible; the fixed seed is intentional.
     std::srand(1234); // NOLINT(cert-msc51-cpp)

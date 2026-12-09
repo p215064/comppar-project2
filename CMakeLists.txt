@@ -14,7 +14,14 @@ string(REPLACE "." "" CUDA_ARCH_LIST "${INSTALLED_GPU_CCS_3}")
 SET(CMAKE_CUDA_ARCHITECTURES ${CUDA_ARCH_LIST})
 set_property(GLOBAL PROPERTY CUDA_ARCHITECTURES "${CUDA_ARCH_LIST}")
 
-cuda_select_nvcc_arch_flags(ARCH_FLAGS Auto)
+if(INSTALLED_GPU_CCS_2 MATCHES "5\\.3")
+  # sem GPU detetada (fallback do modulo lista arquiteturas antigas) -> usar Turing
+  set(CMAKE_CUDA_ARCHITECTURES 75)
+  set_property(GLOBAL PROPERTY CUDA_ARCHITECTURES 75)
+  cuda_select_nvcc_arch_flags(ARCH_FLAGS 7.5)
+else()
+  cuda_select_nvcc_arch_flags(ARCH_FLAGS Auto)
+endif()
 list(APPEND CUDA_NVCC_FLAGS ${ARCH_FLAGS})
 message("-- CUDA Architecture(s): " ${CMAKE_CUDA_ARCHITECTURES})
 

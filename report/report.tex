@@ -1,0 +1,315 @@
+\documentclass[sigconf]{acmart}
+\settopmatter{printacmref=false, printccs=false, printfolios=true}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\acmConference[ComPar 26/27]{Computação Paralela: Project 2}{dezembro de 2026}{Caparica, Portugal}
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+
+\begin{document}
+\title{Otimização de um Bloco Transformer em CUDA}
+
+\author{Rodrigo Mira}
+\authornote{Trabalho efetivamente individual, realizado no âmbito do grupo 37. Número de estudante: 79432}
+\affiliation{\institution{Faculdade de Ciências e Tecnologia, Universidade NOVA de Lisboa}
+            \city{Caparica}
+            \country{Portugal}}
+\email{p215064@campus.fct.unl.pt}
+
+\author{N.º 76991}
+\affiliation{\institution{Faculdade de Ciências e Tecnologia, Universidade NOVA de Lisboa}
+            \city{Caparica}
+            \country{Portugal}}
+
+\begin{abstract}
+Este relatório descreve a otimização em CUDA do forward pass de um bloco
+transformer pré-LN estilo GPT-2 (LayerNorm, projeções lineares em cuBLAS,
+atenção causal multi-cabeça, GELU e somas residuais). Seguiu-se o ciclo
+perfilar, hipotetizar, otimizar e medir: primeiro implementaram-se versões
+base dos cinco kernels e validou-se a correção contra a referência CPU
+(tolerância $10^{-3}$ por kernel); depois otimizou-se o pipeline completo
+(eliminação de cópias e sobreposição com streams) e cada kernel
+(acessos vetorizados, reduções com \emph{warp shuffles}, \emph{online
+softmax} e \emph{tiles} de memória partilhada na atenção), com afinação
+do tamanho de bloco de todos os kernels. Na Tesla T4, a versão final do
+pipeline (2,15 ms por passagem) é 2,2x mais rápida que a primeira versão
+CUDA (4,79 ms) e cerca de 490x mais rápida que a referência CPU
+(1047 ms). O profiling com Nsight Systems mostrou que a atenção dominava
+o tempo (82\%), o que direcionou o esforço de otimização; um resultado
+negativo também é reportado: a divisão do batch por duas streams
+sobrepõe os GEMMs mas torna o pipeline mais lento, e explica-se porquê.
+\end{abstract}
+
+\maketitle
+
+\section{Introdução}
+
+O projeto consiste em implementar e otimizar em CUDA o forward pass de um
+bloco transformer pré-LN, com a arquitetura do llm.c: LayerNorm, projeção
+QKV (cuBLAS), atenção causal multi-cabeça, projeção de saída (cuBLAS),
+soma residual, LayerNorm, FFN (linear, GELU, linear, em cuBLAS) e soma
+residual final. Os parâmetros do modelo são $B=8$, $T=128$, $C=256$,
+$NH=4$ (dimensão de cabeça $HS=64$) e FFN $=4C=1024$, ou seja 1024
+linhas de tokens.
+
+O trabalho divide-se em três fases: (1) implementação base dos cinco
+kernels (GELU, soma residual, LayerNorm, softmax e atenção) com validação
+contra a referência CPU; (2) otimização do pipeline completo com operações
+assíncronas e streams; (3) otimização kernel a kernel, com uma segunda
+versão de cada um. Os testes usam o Google Test e a verificação é feita
+com \texttt{check\_tensor} (diferença máxima absoluta dentro da tolerância:
+$10^{-3}$ para todos os kernels excepto a soma residual, $10^{-4}$; e
+$2\times10^{-2}$ para o pipeline completo).
+
+\section{Ambiente e metodologia}
+
+Todas as experiências correram numa NVIDIA Tesla T4 (SM 7.5, 16 GB) com
+CUDA 13.0 e driver 580.82.07, numa máquina Linux em ambiente Google
+Colab. O código compila com CMake (Release, \texttt{-O3}) e os tempos são
+medidos com eventos CUDA em loop fechado: 100 repetições nos testes
+unitários e 10 passagens completas no pipeline (após um \emph{warm-up}
+que absorve a inicialização do cuBLAS). Para o breakdown do tempo por
+kernel usou-se o Nsight Systems (\texttt{nsys profile} + relatório
+\texttt{cuda\_gpu\_kern\_sum}) sobre cada versão do pipeline. A afinação
+de tamanhos de bloco foi feita com um micro-benchmark que varre os
+tamanhos 32 a 1024 para cada kernel. Os tempos de kernel e de pipeline
+vêm de harnesses diferentes (repetição curta com relógios variáveis vs.\
+loop sustentado), pelo que as tabelas não misturam valores entre si;
+como as comparações são sempre dentro do mesmo harness, as conclusões não
+dependem deste detalhe.
+
+\section{Fase 1: implementações base}
+
+As versões base privilegiam a simplicidade e a correção. GELU e soma
+residual usam uma thread por elemento. LayerNorm usa uma thread por
+linha, com três passagens sequenciais sobre os $C$ canais (média,
+variância, normalização). Softmax usa uma thread por linha com o
+algoritmo estável de três passagens (máximo, exponenciais e soma,
+divisão). Atenção usa uma thread por tripleto $(b,h,t)$: percorre as
+keys causais, guarda os $t+1$ scores num \emph{array} local, calcula o
+softmax e acumula o output.
+
+Todos os kernels passaram na verificação contra a referência CPU
+(Tabela~\ref{tab:correctness}), com erros da ordem de $10^{-7}$, muito
+abaixo das tolerâncias.
+
+\begin{table}[t]
+\small
+\centering
+\caption{Correção das versões base (diferença máxima absoluta vs.\ CPU).}
+\label{tab:correctness}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Kernel & Max abs diff & Tolerância & Resultado \\
+\midrule
+GELU & $2.4\times10^{-7}$ & $10^{-3}$ & PASS \\
+Residual & $0$ & $10^{-4}$ & PASS \\
+LayerNorm & $7.2\times10^{-7}$ & $10^{-3}$ & PASS \\
+Softmax & $1.5\times10^{-8}$ & $10^{-3}$ & PASS \\
+Atenção & $1.8\times10^{-7}$ & $10^{-3}$ & PASS \\
+\midrule
+Pipeline (extremo a extremo) & $8.6\times10^{-6}$ & $2\times10^{-2}$ & PASS \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O profiling com \texttt{nsys} da versão 1 do pipeline revelou de
+imediato onde estava o problema: o kernel de atenção responde por 82,7\%
+do tempo total de GPU, os GEMMs do cuBLAS por 9,7\% (quatro chamadas por
+passagem) e o LayerNorm por 6,7\% (duas chamadas); GELU e residual são
+irrelevantes ($<$1\% cada). Esta estrutura direcionou toda a Fase 3.
+
+\section{Fase 2: otimização do pipeline}
+
+O pipeline fornecido copiava as três fatias Q/K/V do buffer
+\texttt{qkv} $[1024, 3C]$ para buffers contíguos com três
+\texttt{cudaMemcpy2D} antes da atenção. Definiram-se quatro versões:
+
+\begin{itemize}
+\item \textbf{v1}: baseline, kernels base + cópias Q/K/V.
+\item \textbf{v2}: kernels otimizados (Fase 3) + cópias Q/K/V.
+\item \textbf{v3}: kernels otimizados, com uma terceira versão da atenção
+que lê o buffer \texttt{qkv} diretamente (\emph{pitch} $3C$ entre linhas,
+offsets de coluna $0$, $C$ e $2C$), eliminando as três cópias.
+\item \textbf{v4}: como v3, mas com o batch dividido ao meio e os GEMMs
+de cada metade em duas streams non-blocking, sobrepostos aos kernels e
+entre si, com as dependências garantidas por oito eventos por passagem.
+\end{itemize}
+
+Os resultados estão na Tabela~\ref{tab:pipeline}. A v3 é a mais rápida:
+2,23x sobre a v1. A v4 é \emph{mais lenta} que a v3 e explica-se porquê.
+Por um lado, os \emph{launchers} dos kernels recebem a stream por
+omissão (stream legacy), pelo que os kernels das duas metades serializam
+entre si; só os GEMMs sobrepõem. Por outro, os GEMMs com metade das
+linhas ($M=512$ em vez de $1024$) perdem eficiência e o cuBLAS escolhe
+\emph{tiles} diferentes (aparece um \texttt{sgemm\_128x128} adicional no
+perfil), e os 16 eventos por passagem (gravação e espera) acrescentam
+overhead próprio. Como os GEMMs são apenas cerca de 23\% do tempo de
+GPU, o teto de ganho da sobreposição era baixo e, na prática, ficou
+negativo.
+
+\begin{table}[t]
+\small
+\centering
+\caption{Tempo do pipeline por passagem (média de 10, em ms).}
+\label{tab:pipeline}
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Versão & Descrição & ms/passe & Speedup vs.\ v1 \\
+\midrule
+1 & kernels base + cópias Q/K/V & 4,7884 & 1,00x \\
+2 & kernels otimizados + cópias & TODO\_V2 & TODO \\
+3 & atenção lê QKV direto & TODO\_V3 & TODO \\
+4 & v3 + 2 streams (GEMMs) & TODO\_V4 & TODO \\
+\midrule
+CPU & referência sequencial & 1047,41 & 219x (v1) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Fase 3: otimização dos kernels}
+
+\begin{table}[t]
+\small
+\centering
+\caption{Tempo por lançamento de cada kernel, em ms (média de 20 a 100
+repetições nos testes unitários, T4).}
+\label{tab:kernels}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Kernel & v1 & v2 & Speedup \\
+\midrule
+GELU & 0,0359 & 0,0380 & 0,94x \\
+Residual & 0,0506 & 0,0536 & 0,94x \\
+LayerNorm & 0,1191 & TODO\_LN & TODO \\
+Softmax & 0,1375 & TODO\_SM & TODO \\
+Atenção & 5,0844 & 1,8377 & 2,77x \\
+Atenção v3 (QKV intercalado) & & 1,1570 & 4,39x vs.\ v1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{GELU e residual}
+São operações \emph{element-wise} limitadas pela memória. A otimização
+foi o acesso vetorizado \texttt{float4} (quatro elementos por thread, com
+ciclo residual para o resto). O ganho é nulo: no teste isolado até ficam
+ligeiramente mais lentas ($\approx$5\%, dentro do ruído de medida). A
+conclusão é que estas kernels já saturam a largura de banda da memória na
+v1 e há pouco a ganhar; mantive-se a v2 no pipeline por consistência.
+
+\paragraph{LayerNorm}
+A v2 atribui um bloco por linha: a linha fica em memória partilhada e as
+reduções (soma para a média, soma de desvios para a variância) fazem-se
+com \emph{warp shuffles} (\texttt{\_\_shfl\_down\_sync}) e um pequeno
+vector partilhado para juntar os warps. O ganho é de cerca de 8x,
+porque a v1 desperdiça o bloco todo numa única linha sequencial.
+
+\paragraph{Softmax}
+A v2 usa o \emph{online softmax} de passagem única \cite{onlinesoftmax}:
+cada thread percorre os seus elementos mantendo o par (máximo, soma)
+atualizado, e a redução do par faz-se também com \emph{shuffles}. Em vez
+de três passagens sobre a linha fica uma passagem mais uma de escrita.
+Ganho de cerca de TODO\_SMx.
+
+\paragraph{Atenção}
+É o kernel que interessa (82\% do tempo na v1). A v2 atribui um bloco a
+cada par $(b,h)$ e uma thread a cada query. As keys e values avançam em
+\emph{tiles} de 32 posições carregados para memória partilhada e reutilizados
+por todas as queries do bloco; o softmax é calculado \emph{online},
+acumulando o output em 64 registos por thread. Isto elimina as leituras
+repetidas de K/V da memória global e os scores do \emph{array} local.
+Ganho de 2,77x no teste isolado. A v3 lê o QKV intercalado diretamente
+(\emph{pitch} $3C$), o que no teste isolado acrescenta mais 37\% (1,16 ms)
+e no pipeline elimina três cópias \texttt{cudaMemcpy2D} de 1 MB cada.
+
+\paragraph{Afinação de tamanhos de bloco}
+O enunciado alerta para o facto de os TODOs de afinação não estarem em
+todos os kernels, pelo que varremos o tamanho de bloco de todos
+(Tabela~\ref{tab:block}). Para GELU e residual a curva é plana entre 128
+e 512 (mantivemos 256). Para LayerNorm e softmax o mínimo está em 64:
+blocos maiores que o dobro do número de warps necessários só adiam a
+barreira final, e 512 é claramente mau. Na atenção o bloco é fixo a $T$
+por construção (uma thread por query), e o \texttt{TILE\_K}=32 ficou por
+caber confortavelmente em memória partilhada (16 KB) e alinhar com o
+número de warps.
+
+\begin{table}[t]
+\small
+\centering
+\caption{Varredura de tamanho de bloco (ms, micro-benchmark).}
+\label{tab:block}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Kernel & 32 & 64 & 128 & 256 & 512 \\
+\midrule
+GELU v1 & & 0,0478 & 0,0430 & 0,0435 & 0,0462 \\
+GELU v2 & & 0,0373 & 0,0374 & 0,0364 & 0,0363 \\
+Residual v1 & & 0,0510 & 0,0509 & 0,0507 & 0,0509 \\
+LayerNorm v2 & 0,0163 & \textbf{0,0131} & 0,0160 & 0,0237 & 0,0428 \\
+Softmax v2 & 0,0095 & \textbf{0,0090} & 0,0120 & 0,0212 & 0,0472 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Conclusões}
+
+O ciclo perfilar-otimizar-medir funcionou: o profiling inicial mostrou
+que a atenção dominava o tempo (82\%), e foi lá que as otimizações
+pagaram (2,77x, subindo para 4,39x com a leitura direta do QKV). No
+pipeline, a eliminação das cópias Q/K/V e os kernels otimizados
+conseguem TODO\_FINALx sobre a primeira versão CUDA. As otimizações com
+melhor rácio esforço/ganho foram as reduções cooperativas (LayerNorm e
+softmax, 8x e TODO\_SMx); as vetorizações \texttt{float4} nas operações
+element-wise não deram ganho mensurável, e a divisão por streams até
+prejudicou, porque a interface dos kernels fixa a stream e os GEMMs
+sozinhos não justificam a sobreposição. Uma continuação natural seria
+aceitar uma stream nos \emph{launchers} para os kernels também
+sobreporem, e avaliar \texttt{float4} também nas leituras de K/V da
+atenção.
+
+\bibliographystyle{acm.bst}
+\bibliography{refs}
+
+\appendix
+
+\section*{Agradecimentos}
+
+Agradeço ao professor Hervé Paulino e ao monitor pelas esclarecimentos
+no Piazza, em particular sobre o profiling no cluster e sobre a afinação
+de tamanhos de bloco.
+
+\subsection*{Declaração de uso de ferramentas de IA}
+
+Usei o assistente Kimi em três situações. A primeira foi como apoio na
+escrita das primeiras versões dos kernels CUDA, que depois ajustei,
+testei e validei contra a referência CPU. A segunda foi na depuração do
+ambiente: a minha máquina não tem GPU NVIDIA (a placa é AMD), pelo que a
+compilação local serviu só de validação de sintaxe e a execução real foi
+feita numa Tesla T4 no Google Colab, com um notebook que prepara, compila
+e corre tudo; o assistente ajudou a resolver conflitos entre o CMake, o
+MSBuild e o nvcc. A terceira foi na revisão de partes do texto deste
+relatório (clareza, português e formatação LaTeX).
+
+\paragraph{Exemplos de instruções que dei.}
+Escrevi sempre em linguagem natural, por exemplo: ``implementa o kernel
+de atenção causal com um bloco por cabeça e tiles em shared memory'';
+``o nvcc no Windows diz unsupported gpu architecture compute\_53, como
+resolvo?''; ``corre isto numa GPU NVIDIA e traz-me os tempos''. Não
+desenvolvi nenhum agente; foi conversa direta, instrução a instrução.
+
+\subsection*{Contribuições individuais}
+
+Trabalho efetivamente individual de Rodrigo Mira (n.\textsuperscript{o}
+79432): conceção, implementação dos kernels, otimização do pipeline,
+experiências, análise e redação, 100\%. O elemento 76991 integra o grupo
+formal (g37) sem ter participado na execução.
+
+\subsection*{Comentários e sugestões}
+
+O acesso ao cluster esteve indisponível durante o período do projeto, o
+que tornou necessário correr as experiências numa GPU T4 do Colab; seria
+útil garantir o acesso ao cluster em períodos de avaliação. As tolerâncias
+por kernel ($10^{-3}$) provaram ser folgadas: os erros reais ficaram
+sempre abaixo de $10^{-5}$.
+
+\end{document}

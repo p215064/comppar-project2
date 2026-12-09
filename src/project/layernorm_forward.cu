@@ -103,7 +103,8 @@ void layernorm_forward(const int version, float* d_out, const float* d_inp,
                           << std::endl;
                 std::exit(1);
             }
-            int block = C < 256 ? C : 256;
+            // bloco 64: o melhor na varredura de tamanhos (C = 256)
+            int block = C < 64 ? C : 64;
             layernorm_forward_kernel2<<<rows, block, C * sizeof(float)>>>(d_out, d_inp, d_weight, d_bias, C, eps);
             break;
         }

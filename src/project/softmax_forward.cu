@@ -94,7 +94,8 @@ void softmax_forward(const int version, float* d_out, const float* d_inp, const 
             break;
         }
         case 2: {
-            int block = C < 128 ? C : 128;
+            // bloco 64: o melhor na varredura de tamanhos
+            int block = C < 64 ? C : 64;
             softmax_forward_kernel2<<<rows, block>>>(d_out, d_inp, C);
             break;
         }

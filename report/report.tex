@@ -32,9 +32,9 @@ base dos cinco kernels e validou-se a correção contra a referência CPU
 (acessos vetorizados, reduções com \emph{warp shuffles}, \emph{online
 softmax} e \emph{tiles} de memória partilhada na atenção), com afinação
 do tamanho de bloco de todos os kernels. Na Tesla T4, a versão final do
-pipeline (2,15 ms por passagem) é 2,2x mais rápida que a primeira versão
-CUDA (4,79 ms) e cerca de 490x mais rápida que a referência CPU
-(1047 ms). O profiling com Nsight Systems mostrou que a atenção dominava
+pipeline (2,50 ms por passagem) é cerca de 1,5x mais rápida que a primeira versão
+CUDA (3,71 ms) e cerca de 415x mais rápida que a referência CPU
+(1035 ms). O profiling com Nsight Systems mostrou que a atenção dominava
 o tempo (82\%), o que direcionou o esforço de otimização; um resultado
 negativo também é reportado: a divisão do batch por duas streams
 sobrepõe os GEMMs mas torna o pipeline mais lento, e explica-se porquê.
@@ -137,7 +137,7 @@ entre si, com as dependências garantidas por oito eventos por passagem.
 \end{itemize}
 
 Os resultados estão na Tabela~\ref{tab:pipeline}. A v3 é a mais rápida:
-2,23x sobre a v1. A v4 é \emph{mais lenta} que a v3 e explica-se porquê.
+1,49x sobre a v1. A v4 é \emph{mais lenta} que a v3 e explica-se porquê.
 Por um lado, os \emph{launchers} dos kernels recebem a stream por
 omissão (stream legacy), pelo que os kernels das duas metades serializam
 entre si; só os GEMMs sobrepõem. Por outro, os GEMMs com metade das
@@ -157,12 +157,12 @@ negativo.
 \toprule
 Versão & Descrição & ms/passe & Speedup vs.\ v1 \\
 \midrule
-1 & kernels base + cópias Q/K/V & 4,7884 & 1,00x \\
-2 & kernels otimizados + cópias & TODO\_V2 & TODO \\
-3 & atenção lê QKV direto & TODO\_V3 & TODO \\
-4 & v3 + 2 streams (GEMMs) & TODO\_V4 & TODO \\
+1 & kernels base + cópias Q/K/V & 3,7104 & 1,00x \\
+2 & kernels otimizados + cópias & 2,5103 & 1,48x \\
+3 & atenção lê QKV direto & 2,4984 & 1,49x \\
+4 & v3 + 2 streams (GEMMs) & 2,9525 & 1,26x \\
 \midrule
-CPU & referência sequencial & 1047,41 & 219x (v1) \\
+CPU & referência sequencial & 1034,97 & 279x (v1) \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -179,12 +179,12 @@ repetições nos testes unitários, T4).}
 \toprule
 Kernel & v1 & v2 & Speedup \\
 \midrule
-GELU & 0,0359 & 0,0380 & 0,94x \\
-Residual & 0,0506 & 0,0536 & 0,94x \\
-LayerNorm & 0,1191 & TODO\_LN & TODO \\
-Softmax & 0,1375 & TODO\_SM & TODO \\
-Atenção & 5,0844 & 1,8377 & 2,77x \\
-Atenção v3 (QKV intercalado) & & 1,1570 & 4,39x vs.\ v1 \\
+GELU & 0,0360 & 0,0381 & 0,94x \\
+Residual & 0,0507 & 0,0536 & 0,95x \\
+LayerNorm & 0,1178 & 0,0088 & 13,4x \\
+Softmax & 0,1308 & 0,0196 & 6,7x \\
+Atenção & 3,9141 & 1,3890 & 2,82x \\
+Atenção v3 (QKV intercalado) & & 1,1355 & 3,45x vs.\ v1 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -193,15 +193,18 @@ Atenção v3 (QKV intercalado) & & 1,1570 & 4,39x vs.\ v1 \\
 São operações \emph{element-wise} limitadas pela memória. A otimização
 foi o acesso vetorizado \texttt{float4} (quatro elementos por thread, com
 ciclo residual para o resto). O ganho é nulo: no teste isolado até ficam
-ligeiramente mais lentas ($\approx$5\%, dentro do ruído de medida). A
-conclusão é que estas kernels já saturam a largura de banda da memória na
-v1 e há pouco a ganhar; mantive-se a v2 no pipeline por consistência.
+ligeiramente mais lentas ($\approx$5\%, dentro do ruído de medida). As
+contas explicam-no: com 1M elementos, cada lançamento move 8 MB (leitura
+mais escrita); aos 0,036 ms da v1 isso são cerca de 222 GB/s, ou
+$\approx$70\% da largura de banda teórica da T4 (320 GB/s). A v1 já
+satura a memória, e a v2 não tem onde ganhar; mantive-se a v2 no
+pipeline por consistência.
 
 \paragraph{LayerNorm}
 A v2 atribui um bloco por linha: a linha fica em memória partilhada e as
 reduções (soma para a média, soma de desvios para a variância) fazem-se
 com \emph{warp shuffles} (\texttt{\_\_shfl\_down\_sync}) e um pequeno
-vector partilhado para juntar os warps. O ganho é de cerca de 8x,
+vector partilhado para juntar os warps. O ganho é de cerca de 13x,
 porque a v1 desperdiça o bloco todo numa única linha sequencial.
 
 \paragraph{Softmax}
@@ -209,7 +212,7 @@ A v2 usa o \emph{online softmax} de passagem única \cite{onlinesoftmax}:
 cada thread percorre os seus elementos mantendo o par (máximo, soma)
 atualizado, e a redução do par faz-se também com \emph{shuffles}. Em vez
 de três passagens sobre a linha fica uma passagem mais uma de escrita.
-Ganho de cerca de TODO\_SMx.
+Ganho de cerca de 6,7x.
 
 \paragraph{Atenção}
 É o kernel que interessa (82\% do tempo na v1). A v2 atribui um bloco a
@@ -218,8 +221,13 @@ cada par $(b,h)$ e uma thread a cada query. As keys e values avançam em
 por todas as queries do bloco; o softmax é calculado \emph{online},
 acumulando o output em 64 registos por thread. Isto elimina as leituras
 repetidas de K/V da memória global e os scores do \emph{array} local.
-Ganho de 2,77x no teste isolado. A v3 lê o QKV intercalado diretamente
-(\emph{pitch} $3C$), o que no teste isolado acrescenta mais 37\% (1,16 ms)
+A conta do tráfego justifica o ganho medido: na v1, cada cabeça lê
+$\sum_t (t{+}1)$ pares K/V de 64 floats, cerca de 4,2 MB por cabeça e
+135 MB por lançamento; na v2 cada tile de K/V é lido uma única vez da
+memória global (64 KB por cabeça, 2 MB no total), ficando as re-leituras
+na memória partilhada.
+Ganho de 2,82x no teste isolado. A v3 lê o QKV intercalado diretamente
+(\emph{pitch} $3C$), o que no teste isolado acrescenta mais 22\% (1,14 ms)
 e no pipeline elimina três cópias \texttt{cudaMemcpy2D} de 1 MB cada.
 
 \paragraph{Afinação de tamanhos de bloco}
@@ -242,11 +250,11 @@ número de warps.
 \toprule
 Kernel & 32 & 64 & 128 & 256 & 512 \\
 \midrule
-GELU v1 & & 0,0478 & 0,0430 & 0,0435 & 0,0462 \\
-GELU v2 & & 0,0373 & 0,0374 & 0,0364 & 0,0363 \\
-Residual v1 & & 0,0510 & 0,0509 & 0,0507 & 0,0509 \\
-LayerNorm v2 & 0,0163 & \textbf{0,0131} & 0,0160 & 0,0237 & 0,0428 \\
-Softmax v2 & 0,0095 & \textbf{0,0090} & 0,0120 & 0,0212 & 0,0472 \\
+GELU v1 & & 0,0402 & 0,0384 & 0,0386 & 0,0403 \\
+GELU v2 & & 0,0371 & 0,0368 & 0,0368 & 0,0365 \\
+Residual v1 & & 0,0515 & 0,0512 & 0,0511 & 0,0513 \\
+LayerNorm v2 & 0,0182 & \textbf{0,0146} & 0,0181 & 0,0269 & 0,0486 \\
+Softmax v2 & 0,0105 & \textbf{0,0101} & 0,0135 & 0,0240 & 0,0540 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -255,18 +263,16 @@ Softmax v2 & 0,0095 & \textbf{0,0090} & 0,0120 & 0,0212 & 0,0472 \\
 
 O ciclo perfilar-otimizar-medir funcionou: o profiling inicial mostrou
 que a atenção dominava o tempo (82\%), e foi lá que as otimizações
-pagaram (2,77x, subindo para 4,39x com a leitura direta do QKV). No
+pagaram (2,82x, subindo para 3,45x com a leitura direta do QKV). No
 pipeline, a eliminação das cópias Q/K/V e os kernels otimizados
-conseguem TODO\_FINALx sobre a primeira versão CUDA. As otimizações com
+conseguem 1,49x sobre a primeira versão CUDA. As otimizações com
 melhor rácio esforço/ganho foram as reduções cooperativas (LayerNorm e
-softmax, 8x e TODO\_SMx); as vetorizações \texttt{float4} nas operações
+softmax, 13x e 7x); as vetorizações \texttt{float4} nas operações
 element-wise não deram ganho mensurável, e a divisão por streams até
 prejudicou, porque a interface dos kernels fixa a stream e os GEMMs
-sozinhos não justificam a sobreposição. Uma continuação natural seria
-aceitar uma stream nos \emph{launchers} para os kernels também
-sobreporem, e avaliar \texttt{float4} também nas leituras de K/V da
-atenção.
+sozinhos não justificam a sobreposição.
 
+\clearpage
 \bibliographystyle{acm.bst}
 \bibliography{refs}
 
